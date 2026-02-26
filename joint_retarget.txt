@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+import json
+import socket
+import threading
+import time
+import struct
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+
+class ArmStatusServer(Node):
+    def __init__(self):
+        super().__init__('arm_status_server')
+        
+        # 配置QoS策略
+        qos_profile = QoSProfile(
+            depth=20,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE
+        )
+        
+        # 订阅左右机械臂状态
+        self.left_arm_subscriber = self.create_subscription(
+            JointState,
+            '/cr100/left_arm_state',
+            self.left_arm_callback,
+            qos_profile
+        )
+        
+        self.right_arm_subscriber = self.create_subscription(
+            JointState,
+            '/cr100/right_arm_state',
+            self.right_arm_callback,
+            qos_profile
+        )
+        
+        # 创建发布器，用于发布接收到的关节位置
+        self.dual_arm_publisher = self.create_publisher(
+            JointState,
+            '/cr100/dual_arm/online_joint_command',
+            10
+        )
+        
+        # 创建双手发布器
+        self.left_hand_pub = self.create_publisher(
+            JointState, "/cr100/left_dexterous_hand_command", 10)
+        self.right_hand_pub = self.create_publisher(
+            JointState, "/cr100/right_dexterous_hand_command", 10)
+        
+        # 存储机械臂状态
+        self.left_arm_status = None
+        self.right_arm_status = None
+        
+        # Socket服务器设置
+        self.socket_thread = threading.Thread(target=self.start_socket_server)
+        self.socket_thread.daemon = True
+        self.socket_thread.start()
+        
+        self.get_logger().info('机械臂状态服务端已启动')
+
+    def left_arm_callback(self, msg):
+        """左机械臂状态回调"""
+        self.left_arm_status = {
+            'joint_names': msg.name,
+            'positions': list(msg.position),
+            'velocities': list(msg.velocity),
+            'efforts': list(msg.effort),
+            'timestamp': time.time()
+        }
+        
+        self.get_logger().debug(f'收到左臂状态: {len(msg.name)}个关节')
+        #self.print_arm_status("左臂", self.left_arm_status)
+
+    def right_arm_callback(self, msg):
+        """右机械臂状态回调"""
+        self.right_arm_status = {
+            'joint_names': msg.name,
+            'positions': list(msg.position),
+            'velocities': list(msg.velocity),
+            'efforts': list(msg.effort),
+            'timestamp': time.time()
+        }
+        
+        self.get_logger().debug(f'收到右臂状态: {len(msg.name)}个关节')
+        #self.print_arm_status("右臂", self.right_arm_status)
+
+    def print_arm_status(self, arm_name, status):
+        """打印机械臂状态"""
+        if status and status['positions']:
+            print(f"\n=== {arm_name}状态更新 ===")
+            print(f"关节名称: {status['joint_names']}")
+            print(f"关节位置: {[f'{p:.3f}' for p in status['positions']]}")
+            print(f"关节速度: {[f'{v:.3f}' for v in status['velocities']]}")
+            print(f"关节力矩: {[f'{e:.3f}' for e in status['efforts']]}")
+
+    def publish_dual_arm_positions(self, positions):
+        """发布双臂关节位置到ROS2话题"""
+        if len(positions) != 14:
+            self.get_logger().warn(f'期望14个关节位置，但收到{len(positions)}个')
+            return
+        
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        
+        # 设置关节名称（假设标准7自由度机械臂关节命名）
+        msg.name = [
+            'left_shoulder_pan', 'left_shoulder_lift', 'left_elbow', 
+            'left_wrist_1', 'left_wrist_2', 'left_wrist_3', 'left_gripper',
+            'right_shoulder_pan', 'right_shoulder_lift', 'right_elbow',
+            'right_wrist_1', 'right_wrist_2', 'right_wrist_3', 'right_gripper'
+        ]
+        
+        # 设置关节位置
+        msg.position = [float(p) for p in positions]
+        
+        # 设置默认速度（所有关节使用相同速度）
+        msg.velocity = [1]  # 单个速度值，所有关节共享
+        
+        self.dual_arm_publisher.publish(msg)
+        self.get_logger().info(f'已发布双臂关节位置: {positions}')
+
+    def publish_hand_positions(self, left_hand_positions, right_hand_positions):
+        """发布双手关节位置到ROS2话题"""
+        # 发布左手位置
+        if left_hand_positions and len(left_hand_positions) == 6:
+            left_msg = JointState()
+            left_msg.header.stamp = self.get_clock().now().to_msg()
+            left_msg.name = [f'left_hand_joint_{i}' for i in range(6)]
+            left_msg.position = [float(p) for p in left_hand_positions]
+            left_msg.velocity = [15.0]  # 灵巧手使用较高速度
+            
+            self.left_hand_pub.publish(left_msg)
+            self.get_logger().info(f'已发布左手关节位置: {left_hand_positions}')
+        elif left_hand_positions:
+            self.get_logger().warn(f'左手期望5个关节位置，但收到{len(left_hand_positions)}个')
+        
+        # 发布右手位置
+        if right_hand_positions and len(right_hand_positions) == 6:
+            right_msg = JointState()
+            right_msg.header.stamp = self.get_clock().now().to_msg()
+            right_msg.name = [f'right_hand_joint_{i}' for i in range(6)]
+            right_msg.position = [float(p) for p in right_hand_positions]
+            right_msg.velocity = [15.0]  # 灵巧手使用较高速度
+            
+            self.right_hand_pub.publish(right_msg)
+            self.get_logger().info(f'已发布右手关节位置: {right_hand_positions}')
+        elif right_hand_positions:
+            self.get_logger().warn(f'右手期望5个关节位置，但收到{len(right_hand_positions)}个')
+
+    def parse_joint_data(self, data):
+        """解析关节数据，支持多种格式"""
+        try:
+            # 尝试解析JSON格式
+            if data.strip().startswith('{'):
+                json_data = json.loads(data)
+                return self.parse_json_data(json_data)
+            
+            # 尝试解析数组格式
+            return self.parse_array_data(data)
+                    
+        except Exception as e:
+            self.get_logger().error(f'解析关节数据失败: {e}, 数据: {data}')
+        
+        return None, None, None
+
+    def parse_json_data(self, json_data):
+        """解析JSON格式数据"""
+        arm_positions = None
+        left_hand_positions = None
+        right_hand_positions = None
+        
+        # 解析双臂数据
+        if 'arm_positions' in json_data and len(json_data['arm_positions']) == 14:
+            arm_positions = [float(p) for p in json_data['arm_positions']]
+        
+        # 解析左手数据
+        if 'left_hand_positions' in json_data and len(json_data['left_hand_positions']) == 6:
+            left_hand_positions = [float(p) for p in json_data['left_hand_positions']]
+        
+        # 解析右手数据
+        if 'right_hand_positions' in json_data and len(json_data['right_hand_positions']) == 6:
+            right_hand_positions = [float(p) for p in json_data['right_hand_positions']]
+        
+        return arm_positions, left_hand_positions, right_hand_positions
+
+    def parse_array_data(self, data):
+        """解析数组格式数据"""
+        # 移除可能的空格和换行符
+        data = data.strip()
+        
+        # 尝试不同的分隔符
+        for separator in [',', ' ', ';', '\t']:
+            if separator in data:
+                numbers = [x.strip() for x in data.split(separator) if x.strip()]
+                return self.parse_numbers(numbers)
+        
+        # 如果没有明确的分隔符，尝试正则提取数字
+        import re
+        numbers = re.findall(r"[-+]?\d*\.\d+|\d+", data)
+        return self.parse_numbers(numbers)
+
+    def parse_numbers(self, numbers):
+        """解析数字数组"""
+        arm_positions = None
+        left_hand_positions = None
+        right_hand_positions = None
+        
+        # 转换为浮点数
+        try:
+            floats = [float(x) for x in numbers]
+        except:
+            return None, None, None
+        
+        # 根据长度判断数据格式
+        if len(floats) == 14:
+            # 只有双臂数据
+            arm_positions = floats
+        elif len(floats) == 24:  # 14(双臂) + 5(左手) + 5(右手)
+            arm_positions = floats[:14]
+            left_hand_positions = floats[14:19]
+            right_hand_positions = floats[19:24]
+        elif len(floats) == 10:  # 只有双手数据
+            left_hand_positions = floats[:5]
+            right_hand_positions = floats[5:10]
+        
+        return arm_positions, left_hand_positions, right_hand_positions
+
+    def start_socket_server(self):
+        """启动Socket服务器"""
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind(('192.168.1.111', 5556))
+        server_socket.listen(5)
+        
+        self.get_logger().info('Socket服务器已启动，等待客户端连接...')
+        
+        while True:
+            try:
+                client_socket, addr = server_socket.accept()
+                self.get_logger().info(f'客户端已连接: {addr}')
+                
+                # 为每个客户端创建独立的处理线程
+                client_thread = threading.Thread(
+                    target=self.handle_client_connection, 
+                    args=(client_socket, addr)
+                )
+                client_thread.daemon = True
+                client_thread.start()
+                
+            except Exception as e:
+                self.get_logger().error(f'Socket服务器错误: {e}')
+                time.sleep(1)
+
+    def handle_client_connection(self, client_socket, addr):
+        """处理客户端连接"""
+        try:
+            # 设置socket超时，避免阻塞
+            client_socket.settimeout(0.1)
+            
+            while True:
+                buffer = ""
+                try:
+                    # 接收数据
+                    data = client_socket.recv(2048).decode('utf-8')
+                    if not data:
+                        break  # 客户端断开连接
+                    buffer += data
+                
+                    # 处理完整的数据包（以换行符分隔）
+                    while '\n' in buffer:
+                        line, buffer = buffer.split('\n', 1)
+                        if line.strip():
+                            arm_positions, left_hand_positions, right_hand_positions = self.parse_joint_data(line.strip())
+                    #self.get_logger().info(f'收到客户端数据: {data.strip()}')
+                    
+                    # 解析关节数据
+                    # arm_positions, left_hand_positions, right_hand_positions = self.parse_joint_data(data)
+                    
+                    # 发布双臂数据
+                    if arm_positions:
+                        self.publish_dual_arm_positions(arm_positions)
+                    
+                    # 发布双手数据
+                    if left_hand_positions or right_hand_positions:
+                        self.publish_hand_positions(left_hand_positions, right_hand_positions)
+                        
+                    if not arm_positions and not left_hand_positions and not right_hand_positions:
+                        self.get_logger().warn(f'无法解析关节数据: {data.strip()}')
+                        
+                except socket.timeout:
+                    # 超时是正常的，继续循环
+                    pass
+                except UnicodeDecodeError:
+                    self.get_logger().warn('收到非UTF-8编码数据')
+                
+                # 准备发送状态数据给客户端
+                status_data = {
+                    'left_arm': self.left_arm_status,
+                    'right_arm': self.right_arm_status,
+                    'timestamp': time.time()
+                }
+                
+                # 转换为JSON并发送
+                try:
+                    json_data = json.dumps(status_data, default=str)
+                    client_socket.send((json_data + '\n').encode('utf-8'))
+                except:
+                    break  # 发送失败，可能是客户端断开
+                
+                time.sleep(0.1)  # 100ms发送间隔
+                
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+            self.get_logger().info(f'客户端断开连接: {addr}, 错误: {e}')
+        except Exception as e:
+            self.get_logger().error(f'处理客户端连接时出错: {e}')
+        finally:
+            try:
+                client_socket.close()
+            except:
+                pass
+
+def main():
+    rclpy.init()
+    
+    try:
+        server = ArmStatusServer()
+        rclpy.spin(server)
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"程序异常: {e}")
+    finally:
+        server.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
+

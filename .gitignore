@@ -1,0 +1,16 @@
+# 大文件/数据/日志（按你项目情况可再加）
+*.zip
+*.mcap
+output/
+my_bag/
+*.bag
+*.db3
+*.onnx
+*.engine
+*.pt
+*.pth
+*.ckpt
+*.tar
+*.bin
+*.log
+.DS_Store
